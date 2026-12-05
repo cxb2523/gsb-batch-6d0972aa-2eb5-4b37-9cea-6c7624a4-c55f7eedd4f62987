@@ -12,4 +12,6 @@ Use sinc when reducing rate and retaining spectral shape matters. Nearest and li
 
 All channels use the same geometry. `resampleMono` delegates to the canonical resampling implementation so the two APIs agree. A same-rate call validates options and may return the original buffer.
 
+Every mode (`nearest`, `linear`, `sinc`) constructs its result through the same `AudioBuffer` path and copies the source buffer's `encoding` provenance onto the output, so a decoded 24-bit or float WAV stays in its original encoding when the resampled buffer is exported with `encodeWav` and no explicit encoding.
+
 The implementation is bounded and intended for local analysis, not a claim of mastering-grade sample-rate conversion. Compare known tones near the target Nyquist frequency when assessing a workflow.

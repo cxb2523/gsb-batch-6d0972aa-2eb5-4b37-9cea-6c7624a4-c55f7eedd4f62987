@@ -1,5 +1,21 @@
-import { AudioBuffer } from './buffer.js';
+import { AudioBuffer, type AudioEncoding } from './buffer.js';
 import { assertInteger, assertInRange, assertFinite } from './validation.js';
+
+/**
+ * Encoding provenance for a concatenation: preserved only when every part
+ * shares the same known encoding; a mix (or unknown origins) yields
+ * `undefined` so export falls back to pcm16 rather than guessing.
+ */
+function commonEncoding(parts: readonly AudioBuffer[]): AudioEncoding | undefined {
+  let encoding: AudioEncoding | undefined;
+  for (const part of parts) {
+    if (part.encoding === undefined) return undefined;
+    if (encoding === undefined) encoding = part.encoding;
+    else if (encoding !== part.encoding) return undefined;
+  }
+  return encoding;
+}
+
 export function sliceAudio(audio: AudioBuffer, start: number, end = audio.numSamples): AudioBuffer {
   assertInteger(start, 'start');
   assertInteger(end, 'end');
@@ -10,6 +26,7 @@ export function sliceAudio(audio: AudioBuffer, start: number, end = audio.numSam
     audio.numChannels,
     end - start,
     audio.data.map((channel) => channel.subarray(start, end)),
+    audio.encoding,
   );
 }
 export function concatAudio(parts: readonly AudioBuffer[]): AudioBuffer {
@@ -19,7 +36,13 @@ export function concatAudio(parts: readonly AudioBuffer[]): AudioBuffer {
     if (part.sampleRate !== first.sampleRate || part.numChannels !== first.numChannels)
       throw new RangeError('Audio format mismatch');
   const total = parts.reduce((sum, part) => sum + part.numSamples, 0),
-    out = new AudioBuffer(first.sampleRate, first.numChannels, total);
+    out = new AudioBuffer(
+      first.sampleRate,
+      first.numChannels,
+      total,
+      undefined,
+      commonEncoding(parts),
+    );
   let offset = 0;
   for (const part of parts) {
     for (let c = 0; c < out.numChannels; c++) out.getChannel(c).set(part.getChannel(c), offset);
@@ -33,6 +56,7 @@ export function reverseAudio(audio: AudioBuffer): AudioBuffer {
     audio.numChannels,
     audio.numSamples,
     audio.data.map((channel) => new Float32Array(channel).reverse()),
+    audio.encoding,
   );
 }
 export function gainAudio(audio: AudioBuffer, gain: number): AudioBuffer {
@@ -42,6 +66,7 @@ export function gainAudio(audio: AudioBuffer, gain: number): AudioBuffer {
     audio.numChannels,
     audio.numSamples,
     audio.data.map((channel) => Float32Array.from(channel, (value) => value * gain)),
+    audio.encoding,
   );
 }
 export function fadeAudio(
@@ -65,5 +90,11 @@ export function fadeAudio(
         ),
     ),
   );
-  return new AudioBuffer(audio.sampleRate, audio.numChannels, audio.numSamples, channels);
+  return new AudioBuffer(
+    audio.sampleRate,
+    audio.numChannels,
+    audio.numSamples,
+    channels,
+    audio.encoding,
+  );
 }

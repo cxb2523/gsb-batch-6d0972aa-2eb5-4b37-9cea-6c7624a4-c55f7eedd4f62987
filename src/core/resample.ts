@@ -37,7 +37,7 @@ export function resample(
   for (const channel of buffer.data) assertFiniteSamples(channel);
   if (targetSampleRate === buffer.sampleRate) return buffer;
   if (buffer.numSamples === 0) {
-    return new AudioBuffer(targetSampleRate, buffer.numChannels, 0);
+    return new AudioBuffer(targetSampleRate, buffer.numChannels, 0, undefined, buffer.encoding);
   }
   const ratio = targetSampleRate / buffer.sampleRate;
   const outSamples = Math.max(1, Math.round(buffer.numSamples * ratio));
@@ -45,7 +45,13 @@ export function resample(
     radius = Math.ceil(halfWidth / cutoff);
   if (mode === 'sinc' && radius > 512)
     throw new RangeError('Sinc conversion ratio exceeds kernel budget');
-  const out = new AudioBuffer(targetSampleRate, buffer.numChannels, outSamples);
+  const out = new AudioBuffer(
+    targetSampleRate,
+    buffer.numChannels,
+    outSamples,
+    undefined,
+    buffer.encoding,
+  );
   for (let c = 0; c < buffer.numChannels; c++) {
     const src = buffer.getChannel(c);
     const dst = out.getChannel(c);

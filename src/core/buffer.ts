@@ -7,6 +7,13 @@
 // mutations of the caller's array do not break the buffer's invariants.
 // The internal channel data itself is mutable (sample views) so callers
 // can transform samples in place without rebuilding the buffer.
+//
+// `encoding` records the sample encoding the buffer originated from (for
+// example 'pcm24' after decoding a 24-bit WAV). It is provenance metadata
+// only: sample storage is always Float32. Derived operations (resampling,
+// slicing, ...) carry the value forward so exporters can default back to
+// the source encoding. Buffers created by generators leave it undefined,
+// and WAV export treats that as "unknown" and falls back to pcm16.
 
 import { assertSampleRate, MAX_SAMPLES_PER_BUFFER } from './sample-rate.js';
 import { assertFiniteSamples } from './validation.js';
@@ -15,11 +22,32 @@ export type ChannelData = Float32Array;
 export type SampleRate = number;
 export type NumChannels = number;
 
+/**
+ * Sample encodings understood by the WAV reader/writer. The same union is
+ * reused by the IO layer (`WavEncoding` is an alias) so metadata recorded on
+ * an AudioBuffer is always directly usable by `encodeWav`.
+ */
+export type AudioEncoding = 'pcm8' | 'pcm16' | 'pcm24' | 'pcm32' | 'float32' | 'float64';
+
+export const AUDIO_ENCODINGS: readonly AudioEncoding[] = Object.freeze([
+  'pcm8',
+  'pcm16',
+  'pcm24',
+  'pcm32',
+  'float32',
+  'float64',
+]);
+
+export function isAudioEncoding(value: unknown): value is AudioEncoding {
+  return typeof value === 'string' && (AUDIO_ENCODINGS as readonly string[]).includes(value);
+}
+
 export interface AudioBufferShape {
   readonly sampleRate: SampleRate;
   readonly numChannels: NumChannels;
   readonly numSamples: number;
   readonly length: number;
+  readonly encoding?: AudioEncoding;
 }
 
 export class AudioBuffer implements AudioBufferShape {
@@ -28,12 +56,15 @@ export class AudioBuffer implements AudioBufferShape {
   readonly numSamples: number;
   readonly length: number;
   readonly data: ReadonlyArray<ChannelData>;
+  /** Original sample encoding when known; undefined for synthetic buffers. */
+  readonly encoding?: AudioEncoding;
 
   constructor(
     sampleRate: SampleRate,
     numChannels: NumChannels,
     numSamples: number,
     data?: ChannelData[],
+    encoding?: AudioEncoding,
   ) {
     if (!Number.isFinite(sampleRate) || sampleRate <= 0) {
       throw new RangeError(`AudioBuffer: sampleRate must be > 0, got ${sampleRate}`);
@@ -51,10 +82,13 @@ export class AudioBuffer implements AudioBufferShape {
     assertSampleRate(sampleRate);
     if (numChannels > 32 || numSamples * numChannels > MAX_SAMPLES_PER_BUFFER)
       throw new RangeError('AudioBuffer exceeds channel or aggregate sample limit');
+    if (encoding !== undefined && !isAudioEncoding(encoding))
+      throw new RangeError(`AudioBuffer: unsupported encoding ${String(encoding)}`);
     this.sampleRate = sampleRate;
     this.numChannels = numChannels;
     this.numSamples = numSamples;
     this.length = numSamples;
+    this.encoding = encoding;
     if (data) {
       if (data.length !== numChannels) {
         throw new RangeError(

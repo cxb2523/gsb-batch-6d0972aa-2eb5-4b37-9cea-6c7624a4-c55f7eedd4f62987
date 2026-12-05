@@ -4,6 +4,7 @@ export function describe(): string {
   return `${NAME} v${VERSION}`;
 }
 export { AudioBuffer } from './core/buffer.js';
+export type { AudioEncoding } from './core/buffer.js';
 export { fft, ifft } from './core/fft.js';
 export { stft, istft } from './core/frame.js';
 export { generateSine, generateWhiteNoise } from './core/generators.js';

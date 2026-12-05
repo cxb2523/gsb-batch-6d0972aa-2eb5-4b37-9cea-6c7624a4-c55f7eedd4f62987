@@ -2,6 +2,7 @@ import { it, expect } from 'vitest';
 import * as api from '../core/index.js';
 it('keeps the complete core export contract explicit', () => {
   expect(Object.keys(api).sort()).toEqual([
+    'AUDIO_ENCODINGS',
     'AudioBuffer',
     'MAX_DURATION_SECONDS',
     'MAX_FFT_SIZE',
@@ -82,6 +83,7 @@ it('keeps the complete core export contract explicit', () => {
     'ifft',
     'ifftInPlace',
     'ifftReal',
+    'isAudioEncoding',
     'isDownmixPolicy',
     'isFiniteNumber',
     'isPow2',

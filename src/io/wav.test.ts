@@ -28,6 +28,7 @@ it('pins the complete WAVE metadata schema', () => {
     channels: 1,
     bitsPerSample: 16,
     format: 'pcm',
+    encoding: 'pcm16',
     frames: 4,
     blockAlign: 2,
     dataOffset: 44,

@@ -23,7 +23,7 @@ export function downmixToMono(buffer: AudioBuffer, policy: DownmixPolicy = 'aver
     throw new RangeError('Downmix policy requires at least two channels');
   for (const channel of buffer.data) assertFiniteSamples(channel);
   const n = buffer.numSamples;
-  const out = new AudioBuffer(buffer.sampleRate, 1, n);
+  const out = new AudioBuffer(buffer.sampleRate, 1, n, undefined, buffer.encoding);
   const dst = out.getChannel(0);
   if (n === 0) return out;
 

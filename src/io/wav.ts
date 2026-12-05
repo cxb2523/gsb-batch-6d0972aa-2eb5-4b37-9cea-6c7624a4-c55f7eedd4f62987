@@ -1,19 +1,31 @@
-import { AudioBuffer } from '../core/buffer.js';
+import { AudioBuffer, isAudioEncoding, type AudioEncoding } from '../core/buffer.js';
 import { assertSampleRate, MAX_SAMPLES_PER_BUFFER } from '../core/sample-rate.js';
 import { asDataView, writeFourCC, type ByteSource } from './bytes.js';
 import { scanRiff } from './riff.js';
 import * as pcm from './pcm.js';
 
-export type WavEncoding = 'pcm8' | 'pcm16' | 'pcm24' | 'pcm32' | 'float32' | 'float64';
+export type WavEncoding = AudioEncoding;
 export interface WavInfo {
   sampleRate: number;
   channels: number;
   bitsPerSample: number;
   format: 'pcm' | 'float';
+  /** Canonical encoding identifier derived from the format tag and bit depth. */
+  encoding: WavEncoding;
   frames: number;
   blockAlign: number;
   dataOffset: number;
   dataBytes: number;
+}
+
+function encodingFromFormat(tag: number, bitsPerSample: number): WavEncoding {
+  if (tag === 1) {
+    if (bitsPerSample === 8) return 'pcm8';
+    if (bitsPerSample === 16) return 'pcm16';
+    if (bitsPerSample === 24) return 'pcm24';
+    return 'pcm32';
+  }
+  return bitsPerSample === 32 ? 'float32' : 'float64';
 }
 
 export function parseWav(input: ByteSource): WavInfo {
@@ -68,6 +80,7 @@ export function parseWav(input: ByteSource): WavInfo {
     channels,
     bitsPerSample,
     format: tag === 1 ? 'pcm' : 'float',
+    encoding: encodingFromFormat(tag, bitsPerSample),
     frames,
     blockAlign,
     dataOffset: data.offset,
@@ -78,7 +91,13 @@ export function parseWav(input: ByteSource): WavInfo {
 export function decodeWav(input: ByteSource): AudioBuffer {
   const info = parseWav(input);
   const view = asDataView(input);
-  const output = new AudioBuffer(info.sampleRate, info.channels, info.frames);
+  const output = new AudioBuffer(
+    info.sampleRate,
+    info.channels,
+    info.frames,
+    undefined,
+    info.encoding,
+  );
   const read =
     info.format === 'float'
       ? info.bitsPerSample === 32
@@ -101,16 +120,44 @@ export function decodeWav(input: ByteSource): AudioBuffer {
   return output;
 }
 
-export function encodeWav(audio: AudioBuffer, encoding: WavEncoding = 'pcm16'): Uint8Array {
-  const encodings = ['pcm8', 'pcm16', 'pcm24', 'pcm32', 'float32', 'float64'];
-  if (!encodings.includes(encoding)) throw new RangeError('Unsupported WAVE encoding');
+/**
+ * Encode an AudioBuffer as a WAV byte array.
+ *
+ * The encoding is resolved in this order:
+ * 1. the explicit `encoding` argument (always wins, and is validated even
+ *    when the buffer carries its own provenance);
+ * 2. the encoding recorded on `audio.encoding` (e.g. the format a decoded WAV
+ *    used, carried through resample/slice derived buffers);
+ * 3. `'pcm16'` when the buffer has no known origin (generators and friends).
+ *
+ * Every validation — encoding support, container limits and sample
+ * representability — runs before the output ArrayBuffer is allocated, so a
+ * failure never leaves a partial byte buffer behind.
+ */
+export function encodeWav(audio: AudioBuffer, encoding?: WavEncoding): Uint8Array {
+  let resolved: WavEncoding;
+  if (encoding !== undefined) {
+    if (!isAudioEncoding(encoding))
+      throw new RangeError(`Unsupported WAVE encoding: ${String(encoding)}`);
+    resolved = encoding;
+  } else if (audio.encoding !== undefined) {
+    if (!isAudioEncoding(audio.encoding))
+      throw new RangeError(
+        `AudioBuffer records an unsupported WAVE encoding: ${String(audio.encoding)}`,
+      );
+    resolved = audio.encoding;
+  } else {
+    resolved = 'pcm16';
+  }
   assertSampleRate(audio.sampleRate);
   if (!Number.isInteger(audio.sampleRate))
     throw new RangeError('WAVE sampleRate must be an integer');
   if (audio.numChannels > 32 || audio.numSamples * audio.numChannels > MAX_SAMPLES_PER_BUFFER)
     throw new RangeError('Audio exceeds WAVE memory or channel limits');
-  const floating = encoding.startsWith('float');
-  const bits = Number(encoding.replace(/[^0-9]/g, ''));
+  assertSamplesEncodable(audio, resolved);
+
+  const floating = resolved.startsWith('float');
+  const bits = Number(resolved.replace(/[^0-9]/g, ''));
   const align = (audio.numChannels * bits) / 8;
   const bytes = audio.numSamples * align;
   const header = floating ? 58 : 44;
@@ -141,15 +188,41 @@ export function encodeWav(audio: AudioBuffer, encoding: WavEncoding = 'pcm16'): 
     pcm32: pcm.writePcm32,
     float32: pcm.writeFloat32,
     float64: pcm.writeFloat64,
-  };
+  } as const satisfies Record<WavEncoding, (view: DataView, offset: number, value: number) => void>;
+  const write = writers[resolved];
   for (let frame = 0; frame < audio.numSamples; frame++) {
     for (let channel = 0; channel < audio.numChannels; channel++) {
-      writers[encoding](
-        view,
-        header + frame * align + (channel * bits) / 8,
-        audio.getChannel(channel)[frame]!,
-      );
+      write(view, header + frame * align + (channel * bits) / 8, audio.getChannel(channel)[frame]!);
     }
   }
   return new Uint8Array(view.buffer);
+}
+
+/**
+ * Validate every sample against the target encoding before any output bytes
+ * are written. Non-finite samples are rejected for every encoding, and a
+ * float32 target additionally requires the value to survive float32 rounding
+ * (values beyond the finite float32 range would otherwise become Infinity).
+ *
+ * Integer PCM uses the normalized [-1, 1] domain with a defined
+ * clip-and-quantize mapping in the `pcm.writePcm*` codecs (the same contract
+ * the library has always documented), so interpolation overshoot from
+ * resampling is clipped instead of aborting the export.
+ */
+function assertSamplesEncodable(audio: AudioBuffer, encoding: WavEncoding): void {
+  const isFloat32 = encoding === 'float32';
+  for (let channel = 0; channel < audio.numChannels; channel++) {
+    const samples = audio.getChannel(channel);
+    for (let i = 0; i < audio.numSamples; i++) {
+      const value = samples[i]!;
+      if (!Number.isFinite(value))
+        throw new RangeError(
+          `WAVE encoding ${encoding}: sample at channel ${channel}, frame ${i} is not finite`,
+        );
+      if (isFloat32 && !Number.isFinite(Math.fround(value)))
+        throw new RangeError(
+          `WAVE encoding float32: sample ${value} at channel ${channel}, frame ${i} exceeds the float32 finite range`,
+        );
+    }
+  }
 }

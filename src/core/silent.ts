@@ -17,5 +17,7 @@ export function createSilentLike(template: AudioBuffer, numSamples?: number): Au
     template.sampleRate,
     template.numChannels,
     numSamples ?? template.numSamples,
+    undefined,
+    template.encoding,
   );
 }

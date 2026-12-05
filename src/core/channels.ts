@@ -7,7 +7,7 @@ export function splitChannels(buffer: AudioBuffer): AudioBuffer[] {
   for (let c = 0; c < buffer.numChannels; c++) {
     const copy = new Float32Array(buffer.numSamples);
     copy.set(buffer.getChannel(c));
-    out[c] = new AudioBuffer(buffer.sampleRate, 1, buffer.numSamples, [copy]);
+    out[c] = new AudioBuffer(buffer.sampleRate, 1, buffer.numSamples, [copy], buffer.encoding);
   }
   return out;
 }
@@ -37,10 +37,12 @@ export function joinChannels(buffers: AudioBuffer[]): AudioBuffer {
     }
   }
   const data: Float32Array[] = new Array(buffers.length);
+  let encoding = first.encoding;
   for (let i = 0; i < buffers.length; i++) {
     const b = buffers[i];
     if (!b) throw new RangeError(`joinChannels: missing channel at index ${i}`);
     data[i] = b.getChannel(0);
+    if (encoding !== b.encoding) encoding = undefined;
   }
-  return new AudioBuffer(sampleRate, buffers.length, numSamples, data);
+  return new AudioBuffer(sampleRate, buffers.length, numSamples, data, encoding);
 }

@@ -26,6 +26,10 @@ import { store } from "$components/node-editor";
 @reactive()
 export default class Sampler extends BaseNode {
   #processor = new SamplerProcessor();
+  // Поколение текущего источника: каждый запуск эффекта смены media и
+  // уничтожение узла увеличивают его. Ответы decodeMedia из устаревшего
+  // поколения (поздно вернувшийся старый файл) не имеют права писать в процессор.
+  #sourceEpoch = 0;
 
   @prop @store media = '';
   @prop buffer: AudioBuffer | null = null;
@@ -47,33 +51,54 @@ export default class Sampler extends BaseNode {
   _connect = () => dispose(
     effect(() => {
       const hash = this.available.value;
-      var cancelled = false;
+      const epoch = ++this.#sourceEpoch;
 
+      // Смена media = чистый сброс: сначала просим процессор очистить
+      // голоса и gate ([RESET]), затем обнуляем каналы. Пока идёт decode,
+      // в процессоре нет ни старых声部, ни старого буфера.
+      this.#processor.resetContext();
       this.buffer = null;
       this.#processor.props.channels = [];
       this.status = !this.media ? '' : hash || !mediaLoaded.value ? 'loading' : 'missing';
 
       if (hash) {
         decodeMedia(hash, ctx).then(buffer => {
-          if (cancelled)
+          // Старый decode, вернувшийся после смены источника/уничтожения,
+          // не должен ничего писать в процессор или в состояние узла.
+          if (epoch !== this.#sourceEpoch)
             return;
 
-          this.status = buffer ? '' : 'missing';
+          if (!buffer) {
+            // Файл есть в списке медиа, но не декодируется: missing и тишина
+            this.status = 'missing';
+            this.buffer = null;
+            this.#processor.props.channels = [];
+            return;
+          }
+
+          this.status = '';
           this.buffer = buffer;
 
-          if (buffer)
-            this.#processor.props.channels = Array.from(
-              { length: Math.min(buffer.numberOfChannels, 2) },
-              (_, i) => buffer.getChannelData(i)
-            );
+          this.#processor.props.channels = Array.from(
+            { length: Math.min(buffer.numberOfChannels, 2) },
+            (_, i) => buffer.getChannelData(i)
+          );
+        }).catch(() => {
+          if (epoch !== this.#sourceEpoch)
+            return;
+
+          this.status = 'missing';
+          this.buffer = null;
+          this.#processor.props.channels = [];
         });
       }
-
-      return () => {
-        cancelled = true;
-      };
     }),
-    () => this.#processor.destroy()
+    () => {
+      // Делаем все в полёте декодирования устаревшими до уничтожения
+      // процессора: destroy вернёт экземпляр в пул в чистом состоянии.
+      this.#sourceEpoch++;
+      this.#processor.destroy();
+    }
   );
 
   async load(file: File | null) {

@@ -219,10 +219,21 @@ export async function defineWorklet<
   );
 
   class CustomAudioWorkletNode extends AudioWorkletNode {
-    destroy() {
-      using.value--;
-      pool.push(this as InstanceType<CustomWorkletConstructor>);
+    // Находится ли экземпляр сейчас в пуле. Не даёт повторно положить
+    // один и тот же узел в пул (двойная очистка эффекта и т.п.).
+    pooled = false;
+
+    // Сбрасывает только исполнительное состояние процессора (context:
+    // голоса, gate, фазы и т.п.) через протокол [RESET]. Параметры и
+    // props узла при этом не трогаются — настройки пользователя сохраняются.
+    resetContext() {
       this.port.postMessage('[RESET]');
+    }
+
+    // Полный возврат узла к исходному состоянию: контекст процессора,
+    // значения AudioParam по умолчанию и исходные props.
+    resetState() {
+      this.resetContext();
 
       for (let key in options.params ?? {}) {
         var param = this.parameters.get(key);
@@ -240,6 +251,16 @@ export async function defineWorklet<
       }
     }
 
+    destroy() {
+      if (this.pooled)
+        return;
+
+      this.pooled = true;
+      using.value--;
+      this.resetState();
+      pool.push(this as InstanceType<CustomWorkletConstructor>);
+    }
+
     props = new Proxy({ ...options.props ?? {} } as D, {
       get: (target, key) => {
         return target[key as keyof D];
@@ -255,6 +276,12 @@ export async function defineWorklet<
       const instance = pool.shift();
 
       if (instance) {
+        instance.pooled = false;
+        // Экземпляр из пула обязан быть в исходном состоянии без звука и
+        // голосов: повторяем сброс в момент выдачи (destroy уже сбрасывал,
+        // но сообщения доставляются асинхронно, а владелец мог мутировать
+        // узел до уничтожения).
+        instance.resetState();
         using.value++;
         return instance;
       }

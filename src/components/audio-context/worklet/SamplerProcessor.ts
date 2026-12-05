@@ -32,6 +32,10 @@ export default await defineWorklet({
   context: {
     gate: 0,
     voices: [] as { pos: number, held: boolean; }[],
+    // Ссылка на массив каналов, с которым уже отработан предыдущий блок.
+    // Замена ссылки означает смену источника: голоса хранят позиции в старом
+    // буфере и должны быть немедленно отброшены.
+    channelRef: null as any,
   },
   options: {
     numberOfInputs: 0,
@@ -39,9 +43,20 @@ export default await defineWorklet({
     outputChannelCount: [2],
   },
   loop(outL, outR) {
-    var left: Float32Array = this.props.channels[0];
-    var right: Float32Array = this.props.channels[1] ?? left;
+    var channels: Float32Array[] = this.props.channels;
     var voices = this.context.voices;
+
+    // Смена набора каналов (новый файл или сброс) — это новая жизнь:
+    // отбрасываем голоса и gate, чтобы позиции старого буфера не продолжали
+    // звучать в новом файле, в т.ч. при удержанном trigger.
+    if (this.context.channelRef !== channels) {
+      this.context.channelRef = channels;
+      voices.length = 0;
+      this.context.gate = 0;
+    }
+
+    var left: Float32Array = channels[0];
+    var right: Float32Array = channels[1] ?? left;
 
     if (!left || !left.length) {
       voices.length = 0;

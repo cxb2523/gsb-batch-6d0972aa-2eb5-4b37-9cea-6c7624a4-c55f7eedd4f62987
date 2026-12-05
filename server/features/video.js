@@ -100,16 +100,40 @@ export async function register({ api, json, wrap, store, actions, mcpTools, acto
     } catch (e) { if (e instanceof OpError) throw e; return null; }
   }
   const need = (pid) => { const v = load(pid); if (!v) throw new OpError('This session has no video', 'not_found', 404); return v; };
-  async function save(pid, v) {
+  async function save(pid, v, { notify = true } = {}) {
     const tmp = metaFile(pid) + '.tmp';
     await fsp.writeFile(tmp, JSON.stringify(v, null, 2));
     await fsp.rename(tmp, metaFile(pid));
-    store.notify(pid, { type: 'video', video: v });
+    if (notify) store.notify(pid, { type: 'video', video: v });
     return v;
   }
   async function removeFiles(pid, vid) {
     const dir = vdir(pid);
     for (const f of await fsp.readdir(dir).catch(() => [])) if (f.startsWith(vid + '.')) await fsp.rm(path.join(dir, f), { force: true });
+  }
+
+  // Replacements and deletions of one session's video run one at a time: a second
+  // request must not read the first one's half-finished state, and must never delete the
+  // video the first one just committed. The lock also covers the (slow) import itself.
+  const locks = new Map();
+  const locked = (pid, fn) => { const run = (locks.get(pid) || Promise.resolve()).then(fn, fn); locks.set(pid, run.catch(() => {})); return run; };
+
+  // Ops that take the old video's soundtrack off the timeline. Only tracks the video
+  // system owns (named “Video sound”) are touched: if every clip on one is the old
+  // soundtrack (or the track is empty), the whole track goes; otherwise just the old
+  // soundtrack clips go and any audio the user put on that track stays. The old
+  // soundtrack asset itself is dropped separately, only if nothing else references it.
+  function oldSoundOps(project, prev) {
+    if (!prev) return [];
+    const oldAid = prev.audioAssetId;
+    const ops = [];
+    for (const t of project.tracks) {
+      if (t.name !== 'Video sound') continue;
+      const stale = oldAid ? t.clips.filter((c) => c.assetId === oldAid) : t.clips;
+      if (stale.length === t.clips.length) ops.push({ op: 'track.remove', args: { trackId: t.id } });
+      else for (const c of stale) ops.push({ op: 'clip.remove', args: { clipId: c.id } });
+    }
+    return ops;
   }
 
   async function writeUpload(stream, dest) {
@@ -162,7 +186,12 @@ export async function register({ api, json, wrap, store, actions, mcpTools, acto
     return index;
   }
 
+  // Build all files for the new video and only commit once the new video.json is written;
+  // failed imports leave the old video, its tracks and its soundtrack untouched.
   async function importVideo(pid, stream, { name, filename, actor, place, offset = 0 }) {
+    return locked(pid, () => importVideoNow(pid, stream, { name, filename, actor, place, offset }));
+  }
+  async function importVideoNow(pid, stream, { name, filename, actor, place, offset = 0 }) {
     store.get(pid);
     if (!Number.isFinite(+offset) || +offset < 0) throw new OpError('offset must be ≥ 0 seconds', 'invalid_args', 400);
     const vid = newId('vid');
@@ -171,35 +200,54 @@ export async function register({ api, json, wrap, store, actions, mcpTools, acto
     const orig = file(pid, vid, `.${ext}`);
     const label = `Importing video “${name}”`;
     const jobId = newId('job');
+    let asset = null, placed = null, committed = false;
     try {
       await writeUpload(stream, orig);
       const info = await probeVideo(orig);
       store.notify(pid, { type: 'job', jobId, status: 'running', label, actor });
       const enc = await makeProxy(orig, file(pid, vid, '.proxy.mp4'), info);
       await makeFilmstrip(file(pid, vid, '.proxy.mp4'), file(pid, vid, '.strip.jpg'), file(pid, vid, '.strip.json'), info).catch(() => null);
-      let asset = null;
       if (info.hasAudio) asset = await actions.importFromFile(pid, orig, { name: `${name} (sound)`, actor });
+      // Everything the old video left on the timeline. Built before the new video commits.
       const prev = load(pid);
+      const project = store.get(pid);
+      const oldOps = oldSoundOps(project, prev);
+      if (oldOps.length) store.run(project, oldOps); // validate against the live timeline; throws before any commit
       const v = {
         videoId: vid, name, duration: r3(info.duration), width: info.width, height: info.height, fps: info.fps, offset: r3(+offset),
         audioAssetId: asset?.id || null, sourceCodec: info.codec, proxyCodec: enc.codec, ...(enc.note ? { note: enc.note } : {}),
         createdAt: new Date().toISOString(), createdBy: actor,
       };
-      let placed = null;
-      if (place && asset) {
-        const r = store.apply(pid, [
-          { op: 'track.add', args: { name: 'Video sound' } },
-          { op: 'clip.add', args: { trackId: '$0.trackId', assetId: asset.id, start: v.offset } },
-        ], { actor, label: `Place sound of “${name}”` });
+      const placeOps = place && asset
+        ? [{ op: 'track.add', args: { name: 'Video sound' } }, { op: 'clip.add', args: { trackId: '$0.trackId', assetId: asset.id, start: v.offset } }]
+        : [];
+      if (placeOps.length) store.run(project, placeOps); // no side effects yet; throws before the commit
+      // Commit point. This is the last fallible step before cleanup: from here on the new
+      // video is the session's video, and only best-effort cleanup remains.
+      await save(pid, v, { notify: false });
+      committed = true;
+      if (placeOps.length) {
+        const r = store.apply(pid, placeOps, { actor, label: `Place sound of “${name}”` });
         placed = { trackId: r.results[0].trackId, clipId: r.results[1].clipId };
       }
-      await save(pid, v);
-      if (prev && prev.videoId !== vid) await removeFiles(pid, prev.videoId);
+      // Cleanup after the commit. It is best-effort per step so one unlucky failure cannot
+      // make a successful replacement look failed; the new video.json is authoritative.
+      try { if (oldOps.length) store.apply(pid, oldOps, { actor, label: `Removed sound of the previous video “${prev?.name || prev?.videoId}”` }); } catch (err) { console.error('video: removing old sound track failed', err); }
+      try { if (prev?.audioAssetId && prev.audioAssetId !== asset?.id) await store.removeAssetIfUnused(pid, prev.audioAssetId, actor); } catch (err) { console.error('video: removing old soundtrack asset failed', err); }
+      try { if (prev && prev.videoId !== vid) await removeFiles(pid, prev.videoId); } catch (err) { console.error('video: removing old files failed', err); }
+      // One notice once metadata, tracks and bin all describe the new video.
+      store.notify(pid, { type: 'video', video: v });
       store.notify(pid, { type: 'job', jobId, status: 'done', label, actor });
       return { ...v, asset, placed };
     } catch (e) {
-      await removeFiles(pid, vid);
-      store.notify(pid, { type: 'job', jobId, status: 'error', label, error: e.message, actor });
+      // A failure before the commit means the new video never became the session's video:
+      // remove its files and roll back the soundtrack asset already registered into the bin.
+      // After the commit the new video stands; cleanup failures are logged, not fatal.
+      if (!committed) {
+        await removeFiles(pid, vid);
+        if (asset) await store.removeAssetIfUnused(pid, asset.id, actor).catch(() => {});
+        store.notify(pid, { type: 'job', jobId, status: 'error', label, error: e.message, actor });
+      }
       throw e;
     }
   }
@@ -297,10 +345,18 @@ export async function register({ api, json, wrap, store, actions, mcpTools, acto
 
   api.delete('/projects/:id/video', wrap(async (req, res) => {
     const pid = req.params.id;
-    const v = need(pid);
-    await fsp.rm(metaFile(pid), { force: true });
-    await removeFiles(pid, v.videoId);
-    store.notify(pid, { type: 'video', video: null });
+    const actor = actorOf(req);
+    await locked(pid, async () => {
+      const v = need(pid);
+      const project = store.get(pid);
+      const ops = oldSoundOps(project, v);
+      if (ops.length) store.run(project, ops); // validate first: the video is untouched if this throws
+      await fsp.rm(metaFile(pid), { force: true });
+      store.notify(pid, { type: 'video', video: null });
+      try { if (ops.length) store.apply(pid, ops, { actor, label: `Removed sound of the deleted video “${v.name || v.videoId}”` }); } catch (err) { console.error('video: removing sound track failed', err); }
+      try { if (v.audioAssetId) await store.removeAssetIfUnused(pid, v.audioAssetId, actor); } catch (err) { console.error('video: removing soundtrack asset failed', err); }
+      try { await removeFiles(pid, v.videoId); } catch (err) { console.error('video: removing video files failed', err); }
+    });
     res.status(204).end();
   }));
 
@@ -329,7 +385,7 @@ export async function register({ api, json, wrap, store, actions, mcpTools, acto
   const pidProp = { projectId: { type: 'string' } };
   mcpTools.push({
     name: 'import_video',
-    description: 'Attach a reference video to the session (one per session; a new one replaces the old) so audio can be cut to picture. Give a public URL or base64 data. NyxMix makes a browser proxy and a filmstrip, and extracts the soundtrack into the bin as an asset (audioAssetId). place:true also adds a "Video sound" track with the soundtrack clip at the video offset. Slow for long videos (it transcodes).',
+    description: 'Attach a reference video to the session (one per session; a new one replaces the old, and the old video\'s files, "Video sound" track and soundtrack asset are cleaned up) so audio can be cut to picture. Give a public URL or base64 data. NyxMix makes a browser proxy and a filmstrip, and extracts the soundtrack into the bin as an asset (audioAssetId). place:true also adds a "Video sound" track with the soundtrack clip at the video offset; place:false leaves no "Video sound" track behind. A failed import keeps the previous video and its sound exactly as they were. Slow for long videos (it transcodes).',
     inputSchema: { type: 'object', properties: { ...pidProp, url: { type: 'string' }, base64: { type: 'string' }, name: { type: 'string', description: 'Name incl. extension helps ffmpeg, e.g. "interview.mp4"' }, place: { type: 'boolean' }, offset: { type: 'number', minimum: 0, description: 'Timeline seconds where the video starts (default 0)' } }, required: ['projectId'] },
     handler: async (a, actor) => {
       const opts = { actor, place: !!a.place, offset: a.offset ?? 0 };

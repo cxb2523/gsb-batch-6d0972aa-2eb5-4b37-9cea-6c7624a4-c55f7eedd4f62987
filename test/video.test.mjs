@@ -141,9 +141,165 @@ test('path traversal and bad ids are rejected', async () => {
   assert.deepEqual(fs.readdirSync(path.join(pdir, 'video')), []);
 });
 
-test('delete removes the video but keeps the soundtrack asset', async () => {
+test('delete removes the video and cleans up its soundtrack and track', async () => {
   assert.equal((await fetch(`${BASE}/api/projects/${pid}/video`, { method: 'DELETE' })).status, 204);
   assert.equal((await j('GET', `/api/projects/${pid}/video`)).status, 404);
   assert.deepEqual(fs.readdirSync(path.join(dir, 'data', 'projects', pid, 'video')), []);
-  assert.ok((await j('GET', `/api/projects/${pid}`)).data.assets.some((a) => a.id === meta.audioAssetId));
+  const p = (await j('GET', `/api/projects/${pid}`)).data;
+  assert.ok(!p.assets.some((a) => a.id === meta.audioAssetId), 'soundtrack asset removed from the bin');
+  assert.ok(!p.tracks.some((t) => t.name === 'Video sound'), 'Video sound track removed');
+});
+
+// ── replacement cleanup ──────────────────────────────────────────────────
+// A small video whose soundtrack is a tone of the given frequency, so a leftover
+// soundtrack is easy to tell apart.
+const mkVideo = (file, { freq = 440, dur = 1 } = {}) => {
+  execFileSync('ffmpeg', ['-y', '-loglevel', 'error',
+    '-f', 'lavfi', '-i', `testsrc2=s=320x180:r=25:d=${dur}`, '-f', 'lavfi', '-i', `sine=f=${freq}:d=${dur}`,
+    '-map', '0:v', '-map', '1:a', '-c:v', 'mpeg4', '-q:v', '5', '-c:a', 'aac', '-shortest', file]);
+  return file;
+};
+const upload = async (projectId, file, { place, offset, name } = {}) => {
+  const q = new URLSearchParams({ name: name || path.basename(file) });
+  if (place !== undefined) q.set('place', place ? '1' : '0');
+  if (offset !== undefined) q.set('offset', String(offset));
+  return fetch(`${BASE}/api/projects/${projectId}/video?${q}`, { method: 'POST', body: fs.readFileSync(file) });
+};
+const newProject = async (name) => (await j('POST', '/api/projects', { name })).data.id;
+
+test('replacing a video leaves only the new video, track and soundtrack', async () => {
+  const proj = await newProject('Replace');
+  const first = await upload(proj, mkVideo(path.join(dir, 'first.mov'), { freq: 440 }), { place: true, offset: 1 });
+  const old = await first.json();
+  assert.equal(first.status, 201);
+
+  const second = await upload(proj, mkVideo(path.join(dir, 'second.mov'), { freq: 880 }), { place: true, offset: 2.5 });
+  const now = await second.json();
+  assert.equal(second.status, 201);
+  assert.notEqual(now.videoId, old.videoId);
+
+  // Old files are gone: only the new videoId remains in the video folder.
+  const files = fs.readdirSync(path.join(dir, 'data', 'projects', proj, 'video'));
+  assert.ok(files.every((f) => f.startsWith(now.videoId + '.')), `stray old files: ${files}`);
+  assert.ok(files.some((f) => f === now.videoId + '.proxy.mp4'));
+
+  const p = (await j('GET', `/api/projects/${proj}`)).data;
+  const sounds = p.tracks.filter((t) => t.name === 'Video sound');
+  assert.equal(sounds.length, 1, 'exactly one Video sound track');
+  assert.equal(sounds[0].clips.length, 1);
+  assert.equal(sounds[0].clips[0].assetId, now.audioAssetId, 'track carries the new soundtrack');
+  assert.equal(sounds[0].clips[0].start, 2.5, 'new track starts at the new offset');
+  assert.ok(!p.assets.some((a) => a.id === old.audioAssetId), 'old soundtrack asset removed from the bin');
+  assert.ok(p.assets.some((a) => a.id === now.audioAssetId), 'new soundtrack asset in the bin');
+  assert.equal((await j('GET', `/api/projects/${proj}/video`)).data.videoId, now.videoId);
+});
+
+test('place=false replacement leaves no Video sound track', async () => {
+  const proj = await newProject('ReplaceNoPlace');
+  const first = await upload(proj, mkVideo(path.join(dir, 'np-first.mov')), { place: true, offset: 1 });
+  const old = await first.json();
+  assert.equal(first.status, 201);
+
+  const second = await upload(proj, mkVideo(path.join(dir, 'np-second.mov'), { freq: 880 }), { place: false, offset: 3 });
+  const now = await second.json();
+  assert.equal(second.status, 201);
+  assert.equal(now.placed, null);
+
+  const p = (await j('GET', `/api/projects/${proj}`)).data;
+  assert.ok(!p.tracks.some((t) => t.name === 'Video sound'), 'no Video sound track after place=false');
+  assert.ok(p.assets.some((a) => a.id === now.audioAssetId), 'new soundtrack still in the bin');
+  assert.ok(!p.assets.some((a) => a.id === old.audioAssetId), 'old soundtrack removed from the bin');
+  const files = fs.readdirSync(path.join(dir, 'data', 'projects', proj, 'video'));
+  assert.ok(files.every((f) => f.startsWith(now.videoId + '.')), `stray files: ${files}`);
+});
+
+test('a failed replacement keeps the old video and its sound', async () => {
+  const proj = await newProject('FailedReplace');
+  const first = await upload(proj, mkVideo(path.join(dir, 'keep.mov')), { place: true, offset: 1 });
+  const old = await first.json();
+  assert.equal(first.status, 201);
+
+  // A non-video body under a video name is refused before anything is committed.
+  const junk = await fetch(`${BASE}/api/projects/${proj}/video?name=x.mp4&place=1&offset=4`, { method: 'POST', body: Buffer.from('not a video') });
+  assert.equal(junk.status, 415);
+
+  // Old video still readable and unchanged.
+  const g = await j('GET', `/api/projects/${proj}/video`);
+  assert.equal(g.status, 200);
+  assert.equal(g.data.videoId, old.videoId);
+  assert.equal((await fetch(`${BASE}/api/projects/${proj}/video/proxy`)).status, 200);
+  const frame = await fetch(`${BASE}/api/projects/${proj}/video/frame.jpg?time=1.5`);
+  assert.equal(frame.status, 200);
+
+  // Old track and soundtrack intact; the failed upload left no new soundtrack in the bin.
+  const p = (await j('GET', `/api/projects/${proj}`)).data;
+  assert.equal(p.tracks.filter((t) => t.name === 'Video sound').length, 1);
+  assert.equal(p.tracks.find((t) => t.name === 'Video sound').clips[0].assetId, old.audioAssetId);
+  assert.ok(p.assets.some((a) => a.id === old.audioAssetId), 'old soundtrack still in the bin');
+  assert.equal(p.assets.length, 1, 'no stray asset from the failed import');
+  const files = fs.readdirSync(path.join(dir, 'data', 'projects', proj, 'video'));
+  assert.ok(files.every((f) => f.startsWith(old.videoId + '.')), `stray files from failed import: ${files}`);
+});
+
+test('old soundtrack referenced by another clip is kept in the bin', async () => {
+  const proj = await newProject('SharedSound');
+  const first = await upload(proj, mkVideo(path.join(dir, 'shared.mov')), { place: true, offset: 1 });
+  const old = await first.json();
+  assert.equal(first.status, 201);
+
+  // The user reuses the video's sound on a second, ordinary track.
+  const p0 = (await j('GET', `/api/projects/${proj}`)).data;
+  const soundTrack = p0.tracks.find((t) => t.name === 'Video sound');
+  assert.ok(soundTrack);
+  const r = await j('POST', `/api/projects/${proj}/ops`, { ops: [
+    { op: 'track.add', args: { name: 'Voice' } },
+    { op: 'clip.add', args: { trackId: '$0.trackId', assetId: old.audioAssetId, start: 6 } },
+  ] });
+  const otherTrack = r.data.results[0].trackId;
+
+  const second = await upload(proj, mkVideo(path.join(dir, 'shared-b.mov'), { freq: 880 }), { place: true, offset: 2 });
+  const now = await second.json();
+  assert.equal(second.status, 201);
+
+  const p = (await j('GET', `/api/projects/${proj}`)).data;
+  // The reused clip still plays, so its asset must survive; the old Video sound track is
+  // cleaned and only the new video's track remains.
+  assert.ok(p.assets.some((a) => a.id === old.audioAssetId), 'referenced old soundtrack is kept');
+  const voice = p.tracks.find((t) => t.id === otherTrack);
+  assert.equal(voice.clips[0].assetId, old.audioAssetId, 'reused clip intact');
+  const sounds = p.tracks.filter((t) => t.name === 'Video sound');
+  assert.equal(sounds.length, 1, 'only the new Video sound track');
+  assert.equal(sounds[0].clips[0].assetId, now.audioAssetId, 'remaining track is the new video\'s sound');
+  assert.equal((await j('GET', `/api/projects/${proj}/video`)).data.videoId, now.videoId);
+});
+
+test('concurrent replacements serialize to one consistent video', async () => {
+  const proj = await newProject('ConcurrentReplace');
+  // A modest starting video so both replacements have something to replace.
+  const first = await upload(proj, mkVideo(path.join(dir, 'c0.mov'), { freq: 300 }), { place: true, offset: 1 });
+  assert.equal(first.status, 201);
+  await first.json();
+
+  const a = path.join(dir, 'c-a.mov'), b = path.join(dir, 'c-b.mov');
+  mkVideo(a, { freq: 440 }); mkVideo(b, { freq: 880 });
+  const [ra, rb] = await Promise.all([
+    upload(proj, a, { place: true, offset: 2 }),
+    upload(proj, b, { place: true, offset: 4 }),
+  ]);
+  assert.equal(ra.status, 201); assert.equal(rb.status, 201);
+  const [ma, mb] = [await ra.json(), await rb.json()];
+  // The requests are serialized by arrival, so either may have committed last; both
+  // responses are complete, real videos and the session points at exactly one of them.
+  const meta = (await j('GET', `/api/projects/${proj}/video`)).data;
+  assert.ok([ma.videoId, mb.videoId].includes(meta.videoId), `metadata points at ${meta.videoId}`);
+
+  const p = (await j('GET', `/api/projects/${proj}`)).data;
+  const sounds = p.tracks.filter((t) => t.name === 'Video sound');
+  assert.equal(sounds.length, 1, 'one Video sound track survives');
+  assert.equal(sounds[0].clips.length, 1);
+  assert.equal(sounds[0].clips[0].assetId, meta.audioAssetId, 'track and metadata point to the same video');
+  assert.ok(p.assets.some((x) => x.id === meta.audioAssetId));
+  // Only the winning video's files remain; neither intermediate video was deleted out of turn.
+  const files = fs.readdirSync(path.join(dir, 'data', 'projects', proj, 'video'));
+  assert.ok(files.every((f) => f.startsWith(meta.videoId + '.')), `stray files: ${files}`);
 });

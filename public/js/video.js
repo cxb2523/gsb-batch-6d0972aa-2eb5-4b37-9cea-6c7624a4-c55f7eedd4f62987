@@ -107,7 +107,7 @@ export class VideoView {
   }
 
   async remove() {
-    if (!confirm('Remove the video from this session? Its sound stays in the bin.')) return;
+    if (!confirm('Remove the video from this session? Its “Video sound” track and soundtrack asset are removed too (any other audio is kept).')) return;
     try { await call('DELETE', this.base()); this.setMeta(null); } catch (e) { this.app.fail(e); }
   }
 

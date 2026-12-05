@@ -174,12 +174,32 @@ export class Store extends EventEmitter {
     const used = e.project.tracks.some((t) => t.clips.some((c) => c.assetId === assetId))
       || [...e.undo, ...e.redo, ...this.savedVersions(id)].some((s) => s.state?.tracks?.some((t) => t.clips.some((c) => c.assetId === assetId)));
     if (used) throw new OpError('Asset is used by clips (or by clips in undo history or a saved version). Remove those clips first.', 'asset_in_use', 409);
-    e.project.assets = e.project.assets.filter((a) => a.id !== assetId);
+
+    return this.dropAsset(e, asset, actor);
+  }
+
+  // Remove an asset from the bin after checking only the CURRENT timeline for references.
+  // Used by the video feature when it replaces or deletes a reference video: the old
+  // soundtrack asset is machine-owned, not user data, so undo snapshots and saved versions
+  // that merely remember it must not block the cleanup. A clip still on a track does block.
+  async removeAssetIfUnused(id, assetId, actor) {
+    const e = this.entry(id);
+    const asset = e.project.assets.find((a) => a.id === assetId);
+    if (!asset) return false; // already gone
+    if (e.project.tracks.some((t) => t.clips.some((c) => c.assetId === assetId))) {
+      throw new OpError('Asset is still used by clips on the timeline; remove those clips first.', 'asset_in_use', 409);
+    }
+    await this.dropAsset(e, asset, actor);
+    return true;
+  }
+
+  async dropAsset(e, asset, actor) {
+    e.project.assets = e.project.assets.filter((a) => a.id !== asset.id);
     e.project.rev++;
-    await fs.rm(this.assetPath(id, assetId), { force: true });
-    await fs.rm(this.peaksPath(id, assetId), { force: true });
-    await fs.rm(this.previewPath(id, assetId), { force: true });
-    this.changed(id, this.log(id, { actor, label: `Deleted “${asset.name}” from the bin` }));
+    await fs.rm(this.assetPath(e.project.id, asset.id), { force: true });
+    await fs.rm(this.peaksPath(e.project.id, asset.id), { force: true });
+    await fs.rm(this.previewPath(e.project.id, asset.id), { force: true });
+    this.changed(e.project.id, this.log(e.project.id, { actor, label: `Deleted “${asset.name}” from the bin` }));
   }
 
   savedVersions(id) {

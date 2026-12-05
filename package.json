@@ -15,7 +15,8 @@
     "start": "cross-env TARGET='debug' rollup --config --watch",
     "watch": "rollup --config --watch",
     "format": "prettier --write \"**/*.{js,ts,json}\"",
-    "test": "cypress run"
+    "test": "cypress run",
+    "test:node": "tsc -p tsconfig.test.json && node --require ./test/node/register.cjs --test \"dist-test/test/node/*.test.js\""
   },
   "repository": {
     "type": "git",
@@ -57,6 +58,7 @@
     "@rollup/plugin-node-resolve": "^15.0.1",
     "@rollup/plugin-terser": "^0.4.0",
     "@rollup/pluginutils": "^5.0.2",
+    "@types/node": "^18.19.130",
     "@typescript-eslint/eslint-plugin": "^5.51.0",
     "@typescript-eslint/parser": "^5.51.0",
     "async-mutex": "^0.4.0",

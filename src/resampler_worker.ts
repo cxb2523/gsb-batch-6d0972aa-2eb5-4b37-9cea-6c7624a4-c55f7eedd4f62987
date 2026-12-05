@@ -126,6 +126,12 @@ export default class ResamplerWorker {
   public release(): Promise<void> {
     const returnPromise: Promise<void> = new Promise((resolve, reject) => {
       this._worker.onmessage = (event: MessageEvent<ResamplerWorkerReleaseResponse>): void => {
+        // Ignore stale 'process' responses that were already in flight when
+        // release was requested; only the actual release response (which
+        // carries no result) settles this promise.
+        if ('result' in event.data) {
+          return;
+        }
         switch (event.data.command) {
           case 'ok':
             resolve();

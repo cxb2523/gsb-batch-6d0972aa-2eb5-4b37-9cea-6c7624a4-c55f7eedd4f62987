@@ -183,7 +183,18 @@ export class WebVoiceProcessor {
       this._mutex
         .runExclusive(async () => {
           try {
-            if (this._audioContext === null || this._state === WvpState.STOPPED || this.isReleased) {
+            // If a previous recording chain (resampler worker, worklet port or
+            // microphone stream) is still around, release it in an orderly
+            // fashion before creating a new one.
+            const hasLeftoverResources =
+              this._resamplerWorker !== null ||
+              this._recorderNode !== null ||
+              this._microphoneStream !== null;
+            if (hasLeftoverResources) {
+              await this.cleanupRecorder();
+            }
+
+            if (hasLeftoverResources || this._audioContext === null || this._state === WvpState.STOPPED || this.isReleased) {
               const { audioContext, microphoneStream, recorderNode, resamplerWorker } = await this.setupRecorder(this._options);
               this._audioContext = audioContext;
               this._microphoneStream = microphoneStream;
@@ -235,28 +246,75 @@ export class WebVoiceProcessor {
    * Stops and closes resources used. Furthermore, terminates and stops any other
    * instance created initially.
    * AudioContext is kept alive to be used when starting again.
+   *
+   * The resampler worker is first asked to release its WASM instance and clear
+   * its accumulated buffers; only then is the worker terminated, the worklet
+   * port closed and the microphone tracks stopped. No frames are dispatched to
+   * engines once the release has begun. Calling stop when already stopped (or
+   * never started) is a no-op and does not throw.
    */
-  private stop(): Promise<void> {
-    return new Promise((resolve, reject) => {
-      this._mutex
-        .runExclusive(async () => {
-          if (this._audioContext !== null && this._state !== WvpState.STOPPED) {
-            this._resamplerWorker?.terminate();
-            this._recorderNode?.port.close();
-            this._microphoneStream?.getAudioTracks().forEach(track => {
-              track.stop();
-            });
+  private async stop(): Promise<void> {
+    await this._mutex.runExclusive(async () => {
+      const hasRecorderResources =
+        this._resamplerWorker !== null ||
+        this._recorderNode !== null ||
+        this._microphoneStream !== null;
 
-            this._state = WvpState.STOPPED;
-          }
-        })
-        .then(() => {
-          resolve();
-        })
-        .catch((error: any) => {
-          reject(error);
-        });
+      if (this._state === WvpState.STOPPED && !hasRecorderResources) {
+        // Already stopped and cleaned up; nothing to do.
+        return;
+      }
+
+      // Transition to STOPPED first so recorderCallback drops any frames
+      // that arrive while the resampler worker is being released.
+      this._state = WvpState.STOPPED;
+
+      await this.cleanupRecorder();
     });
+  }
+
+  /**
+   * Releases the resampler worker (WASM instance and accumulated buffers),
+   * terminates it, closes the worklet port and stops the microphone tracks.
+   * Waits for in-flight frame dispatches to finish first so no frames are
+   * delivered to engines once the release has begun.
+   */
+  private async cleanupRecorder(): Promise<void> {
+    // Stop feeding new audio chunks into the resampler worker.
+    if (this._recorderNode !== null) {
+      this._recorderNode.port.onmessage = null;
+    }
+
+    // Wait for any in-flight frame dispatch to complete so that no frames
+    // are dispatched to engines after this point.
+    await this._resamplerMutex.runExclusive(() => Promise.resolve());
+
+    const resamplerWorker = this._resamplerWorker;
+    this._resamplerWorker = null;
+    if (resamplerWorker !== null) {
+      try {
+        // Release the WASM resampler instance and clear its accumulated
+        // buffers before terminating the worker.
+        await resamplerWorker.release();
+      } catch (error) {
+        // eslint-disable-next-line no-console
+        console.error('Failed to release resampler worker:', error);
+      } finally {
+        resamplerWorker.terminate();
+      }
+    }
+
+    if (this._recorderNode !== null) {
+      this._recorderNode.port.close();
+      this._recorderNode = null;
+    }
+
+    if (this._microphoneStream !== null) {
+      this._microphoneStream.getAudioTracks().forEach(track => {
+        track.stop();
+      });
+      this._microphoneStream = null;
+    }
   }
 
   /**
@@ -274,7 +332,16 @@ export class WebVoiceProcessor {
   }
 
   private recorderCallback(inputFrame: Int16Array): void {
+    // Drop frames immediately when not recording (e.g. stale frames from a
+    // resampler worker that is being released or has already been stopped).
+    if (this._state !== WvpState.STARTED) {
+      return;
+    }
     this._resamplerMutex.runExclusive(async () => {
+      // Re-check the state: stop() may have run while this frame was queued.
+      if (this._state !== WvpState.STARTED) {
+        return;
+      }
       for (const engine of this._engines) {
         if (engine.worker && engine.worker.postMessage) {
           engine.worker.postMessage({
@@ -295,6 +362,9 @@ export class WebVoiceProcessor {
           } as MessageEvent);
         }
       }
+    }).catch((error: any) => {
+      // eslint-disable-next-line no-console
+      console.error(error);
     });
   }
 

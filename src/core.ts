@@ -18,7 +18,7 @@ import {
   cleanupWebAudioForAudio,
   getGlobalVolume,
   initializeWebAudioForAudio,
-  restoreVolumeLevels
+  restoreVolumesForStoppedChannel
 } from './volume';
 import { setupAudioErrorHandling, handleAudioError } from './errors';
 
@@ -373,6 +373,9 @@ export const playAudioQueue = async (channelNumber: number): Promise<void> => {
 
   const currentAudio: HTMLAudioElement = channel.queue[0];
 
+  // A new track is starting: never let a transition from the previous track linger
+  cancelVolumeTransition(channelNumber);
+
   // Apply channel volume with global volume multiplier if not already set
   if (currentAudio.volume === 1.0 && channel.volume !== undefined) {
     const globalVolume: number = getGlobalVolume();
@@ -427,6 +430,14 @@ export const playAudioQueue = async (channelNumber: number): Promise<void> => {
 
     // Event handler for when audio ends
     const handleEnded = async (): Promise<void> => {
+      // This handler belongs to a specific track. If it is no longer the
+      // channel's current track (it was stopped/skipped/cleared), do nothing
+      // rather than mutating a queue that has already moved on.
+      if (!channel.queue.includes(currentAudio)) {
+        detach();
+        return;
+      }
+
       emitAudioComplete(
         channelNumber,
         {
@@ -440,7 +451,9 @@ export const playAudioQueue = async (channelNumber: number): Promise<void> => {
 
       // Handle looping vs non-looping audio
       if (currentAudio.loop) {
-        // For looping audio, keep in queue and try to restart playback
+        // For looping audio, keep in queue and try to restart playback.
+        // Do not re-apply any volume transition: the loop replays the same
+        // track and must not stack another fade on top of the current one.
         currentAudio.currentTime = 0;
         try {
           await currentAudio.play();
@@ -449,20 +462,32 @@ export const playAudioQueue = async (channelNumber: number): Promise<void> => {
         }
       } else {
         // For non-looping audio, remove from queue and play next
+        detach();
         currentAudio.pause();
         cleanupProgressTracking(currentAudio, channelNumber, audioChannels);
         cleanupWebAudioForAudio(currentAudio, channelNumber);
+
+        // Cancel any transition still running for the track that just ended
+        cancelVolumeTransition(channelNumber);
         channel.queue.shift();
         channel.isPaused = false; // Reset pause state
 
-        // Restore volume levels AFTER removing audio from queue
-        await restoreVolumeLevels(channelNumber);
+        // Restore volumes for channels ducked by this (priority) channel
+        await restoreVolumesForStoppedChannel(channelNumber);
 
         emitQueueChange(channelNumber, audioChannels);
 
         // Play next audio immediately if there's more in queue
         await playAudioQueue(channelNumber);
       }
+    };
+
+    // Removes the listeners added for this specific track so stale handlers
+    // never react to events of tracks that are no longer current
+    const detach = (): void => {
+      currentAudio.removeEventListener('loadedmetadata', handleLoadedMetadata);
+      currentAudio.removeEventListener('play', handlePlay);
+      currentAudio.removeEventListener('ended', handleEnded);
     };
 
     // Add event listeners
@@ -511,13 +536,16 @@ export const stopCurrentAudioInChannel = async (channelNumber: number = 0): Prom
       audioChannels
     );
 
+    // Cancel the in-flight transition for the track being stopped
+    cancelVolumeTransition(channelNumber);
+
     currentAudio.pause();
     cleanupProgressTracking(currentAudio, channelNumber, audioChannels);
     channel.queue.shift();
     channel.isPaused = false; // Reset pause state
 
-    // Restore volume levels AFTER removing from queue (so queue.length check works correctly)
-    await restoreVolumeLevels(channelNumber);
+    // Restore volumes for channels ducked by this (priority) channel
+    await restoreVolumesForStoppedChannel(channelNumber);
 
     emitQueueChange(channelNumber, audioChannels);
 
@@ -556,8 +584,8 @@ export const stopAllAudioInChannel = async (channelNumber: number = 0): Promise<
           audioChannels
         );
 
-        // Restore volume levels when stopping
-        await restoreVolumeLevels(channelNumber);
+        // Cancel the in-flight transition before tearing down the queue
+        cancelVolumeTransition(channelNumber);
 
         currentAudio.pause();
         cleanupProgressTracking(currentAudio, channelNumber, audioChannels);
@@ -568,6 +596,11 @@ export const stopAllAudioInChannel = async (channelNumber: number = 0): Promise<
       );
       channel.queue = [];
       channel.isPaused = false; // Reset pause state
+      channel.fadeState = undefined;
+
+      // Restore volumes for channels ducked by this channel, now that the
+      // queue is empty (the priority channel no longer has audio)
+      await restoreVolumesForStoppedChannel(channelNumber);
 
       emitQueueChange(channelNumber, audioChannels);
     }
@@ -600,7 +633,16 @@ export const stopAllAudio = async (): Promise<void> => {
  */
 export const destroyChannel = async (channelNumber: number = 0): Promise<void> => {
   const channel: ExtendedAudioQueueChannel = audioChannels[channelNumber];
-  if (!channel) return;
+  if (!channel) {
+    // Even for an unknown channel make sure no stale transition state remains,
+    // and that a later transition call on this number cannot throw.
+    cancelVolumeTransition(channelNumber);
+    return;
+  }
+
+  // Cancel any active volume transition before touching the queue so its
+  // pending timer can never mutate state after the channel is gone
+  cancelVolumeTransition(channelNumber);
 
   // Comprehensive cleanup of all audio elements in the queue
   if (channel.queue && channel.queue.length > 0) {
@@ -634,7 +676,7 @@ export const destroyChannel = async (channelNumber: number = 0): Promise<void> =
   // Stop all audio in the channel (this handles additional cleanup)
   await stopAllAudioInChannel(channelNumber);
 
-  // Cancel any active volume transitions
+  // Cancel any active volume transitions (again, in case stopAll started one)
   cancelVolumeTransition(channelNumber);
 
   // Clear all callback sets completely

@@ -953,6 +953,21 @@ export async function toggleRecording(): Promise<void> {
 // ---------- Video reels ----------
 
 let reel: ReelRecorder | null = null
+/** A finished take is being saved; blocks a second stop or a fresh start. */
+let reelSaving = false
+
+/** Save a finished take and put it in front of the user. */
+async function saveAndRevealReel(blob: Blob): Promise<void> {
+  const saved = await window.stemdeck.saveReel(await blob.arrayBuffer())
+  if (saved) {
+    const name = saved.split('/').pop() ?? saved
+    showToast(`Reel saved as ${name}`)
+    // Reels are made to be posted, so put the file in front of you.
+    void window.stemdeck.revealPath(saved)
+  } else {
+    showToast('Reel could not be saved')
+  }
+}
 
 /** Live camera feed for the framing preview, or null when nothing is running. */
 export function reelCamera(): MediaStream | null {
@@ -971,25 +986,25 @@ function mediaAccessHint(kind: 'camera' | 'microphone' | 'screen'): string {
 
 export async function toggleReelRecording(): Promise<void> {
   if (reel) {
+    // A second STOP while the first is still saving is a no-op, not a new take.
+    if (reelSaving) return
     const recorder = reel
     reel = null
+    reelSaving = true
+    // An externally-ended take is already finishing inside the recorder, so
+    // stop() there is idempotent rather than a second take-ending.
+    const external = recorder.endedExternally
     updateReel({ recording: false, mic: false, saving: true })
     try {
-      const blob = await recorder.stop()
-      const saved = await window.stemdeck.saveReel(await blob.arrayBuffer())
-      if (saved) {
-        const name = saved.split('/').pop() ?? saved
-        showToast(`Reel saved as ${name}`)
-        // Reels are made to be posted, so put the file in front of you.
-        void window.stemdeck.revealPath(saved)
-      } else {
-        showToast('Reel could not be saved')
-      }
+      if (external) showToast('Screen share ended — finishing the reel…')
+      await saveAndRevealReel(await recorder.stop())
     } finally {
+      reelSaving = false
       updateReel({ saving: false })
     }
     return
   }
+  if (reelSaving) return
 
   // Prompt up front so a denied permission surfaces as advice, not a black frame.
   const access = await window.stemdeck.mediaAccess()
@@ -1002,11 +1017,21 @@ export async function toggleReelRecording(): Promise<void> {
   // attempted. Bailing here would suppress the very prompt we need.
   const recorder = new ReelRecorder()
   recorder.onScreenEnded = () => {
-    if (reel === recorder) void toggleReelRecording()
+    // The recorder has already finished its take; flip the UI and save that
+    // file instead of leaving the reel running with no screen to capture.
+    if (reel !== recorder) return
+    // Fire-and-forget from the event handler: toggleReelRecording cannot be
+    // awaited here, but it must not be able to strand the recorder either.
+    void Promise.resolve(toggleReelRecording()).catch(() => {})
   }
   try {
     await recorder.start()
   } catch (err) {
+    if (recorder.endedExternally) {
+      await recorder.stop()
+      showToast('Screen share ended before the reel could start')
+      return
+    }
     const denied = (err as Error).name === 'NotAllowedError'
     if (denied && access.screen !== 'granted') {
       showToast(mediaAccessHint('screen'))
@@ -1016,6 +1041,13 @@ export async function toggleReelRecording(): Promise<void> {
     }
     return
   }
+  // The share can be ended before start() even returns; don't mark a finished
+  // take as running, just release it.
+  if (recorder.endedExternally) {
+    await recorder.stop()
+    showToast('Screen share ended before the reel could start')
+    return
+  }
   reel = recorder
   updateReel({ recording: true, mic: false, preview: false })
 }
@@ -1023,12 +1055,14 @@ export async function toggleReelRecording(): Promise<void> {
 /** Mic can be flipped mid-take; the stream opens on first use. */
 export async function toggleReelMic(): Promise<void> {
   const { mic } = useStore.getState().reel
-  if (!reel) {
+  const recording = reel
+  if (!recording) {
     updateReel({ mic: !mic })
     return
   }
+  // Mid-take toggling arms the open stream; the first enableMic() opens it.
   if (mic) {
-    reel.muteMic()
+    recording.muteMic()
     updateReel({ mic: false })
     return
   }
@@ -1040,11 +1074,22 @@ export async function toggleReelMic(): Promise<void> {
     showToast(mediaAccessHint('microphone'))
     return
   }
+  // The take may have stopped while the permission prompt was up — a mic
+  // opened now would be orphaned and never routed or released.
+  if (reel !== recording) return
   try {
-    await reel.enableMic()
+    await recording.enableMic()
+    if (reel !== recording) {
+      // stop() landed during the permission prompt; the recorder released it.
+      updateReel({ mic: false })
+      return
+    }
     updateReel({ mic: true })
   } catch (err) {
-    showToast(`Could not open the mic: ${(err as Error).message}`)
+    updateReel({ mic: false })
+    // Stopping the take is a normal way for enableMic() to fail; report only
+    // a device/permission error that happened while the take was still live.
+    if (reel === recording) showToast(`Could not open the mic: ${(err as Error).message}`)
   }
 }
 

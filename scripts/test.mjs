@@ -15,7 +15,8 @@ const TESTS = [
   'src/renderer/src/stem-layout.test.ts',
   'src/worklet/deck-processor.test.ts',
   'src/renderer/src/camelot.test.ts',
-  'src/renderer/src/stem-queue.test.ts'
+  'src/renderer/src/stem-queue.test.ts',
+  'src/renderer/src/video/reel.test.ts'
 ]
 
 await build({

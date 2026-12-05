@@ -66,9 +66,21 @@ let masterBus: AudioNode;
 let eq: BiquadFilterNode;
 let compressor: DynamicsCompressorNode;
 let playing = false;
-let recordOutput = false;
+let recordOutput = false; // single source of truth for the WAV output recording switch
 let outputRecorderRef: typeof OutputRecorder;
-let recorder: OutputRecorder;
+
+/**
+ * A single WAV recording session. A session owns its OutputRecorder instance
+ * and tracks whether its export was already requested / completed so that
+ * duplicated stop calls can never produce a second file and teardown happens
+ * exactly once after the export callback.
+ */
+interface RecordingSession {
+    recorder: OutputRecorder;
+    exportRequested: boolean;
+    completed: boolean;
+}
+let recordingSession: RecordingSession | null = null;
 let instrumentModulesList: InstrumentModules[]; // holds all modules for each instantiated instrument
 let playingEventVoices: Record<number, EventVoiceList>[]; // [instrumentIndex][eventId][eventVoiceIndex]
 let pool: {
@@ -151,20 +163,87 @@ export const reset = ( resetEventCounter = false ): void => {
     }
 };
 
+/**
+ * Start or stop playback of the sequencer engine.
+ *
+ * This only maintains the playback flag and halts scheduled voices on stop.
+ * The WAV recording switch (`recordOutput`) is owned exclusively by
+ * {@link toggleRecordingState}: playback start/stop never flips it (the old
+ * implementation flipped it here AND inside toggleRecordingState, toggling
+ * the state twice). When playback stops while a recording session is active,
+ * the session is finalized through the single export entry point, which is
+ * idempotent per session — so repeated stop calls neither produce a second
+ * file nor export an empty recording when nothing was being recorded.
+ */
 export const togglePlayback = ( setPlaying: boolean ): void => {
     playing = setPlaying;
-    if ( playing ) {
-        // in case we were recording, unset the state to store the buffer
-        recordOutput = !recordOutput;
-        AudioService.toggleRecordingState();
-    } else {
+    if ( !playing ) {
         reset();
-        if ( recordOutput && recorder ) {
-            recorder.stop();
-            recorder.export();
-        }
+        finalizeRecordingSession();
     }
 };
+
+/**
+ * The single entry point that maintains the WAV output recording switch.
+ * Enabling always starts a clean recording session (a fresh recorder whose
+ * worker receives `init` + `clear`, so no previous buffer can linger);
+ * disabling finalizes the active session with exactly one WAV export.
+ * This is the only place that flips `recordOutput` for a user toggle.
+ */
+export const toggleRecordingState = (): void => {
+    if ( recordOutput ) {
+        finalizeRecordingSession();
+    } else {
+        startRecordingSession();
+    }
+};
+
+/**
+ * Begin a new WAV recording session. Every session creates its own
+ * OutputRecorder, which initializes and clears its worker and connects a
+ * fresh ScriptProcessor tap onto the master compressor.
+ */
+function startRecordingSession(): void {
+    if ( !outputRecorderRef || !compressor ) {
+        // output recording is not supported / audio routing has not been
+        // initialized; keep the switch honest instead of claiming a recording
+        recordOutput = false;
+        return;
+    }
+    const session: RecordingSession = {
+        recorder: null as unknown as OutputRecorder,
+        exportRequested: false,
+        completed: false
+    };
+    session.recorder = new outputRecorderRef( compressor, {
+        callback: ( blob: Blob ): void => handleRecordingComplete( blob, session )
+    });
+    recordingSession = session;
+    recordOutput = true;
+    session.recorder.record();
+}
+
+/**
+ * Request the single WAV export of the active recording session.
+ * Safe to invoke repeatedly (duplicate stop events, stopping playback and
+ * toggling the record switch off in either order): only the first call per
+ * session posts `exportWAV`. When no session exists or its export has already
+ * been requested this is a no-op, so stopping playback while not recording
+ * never creates or downloads an empty file.
+ */
+function finalizeRecordingSession(): void {
+    const session = recordingSession;
+    if ( !session || session.exportRequested ) {
+        return;
+    }
+    session.exportRequested = true;
+    // the switch reflects "stopped" immediately; the WAV Blob arrives
+    // asynchronously from the worker and the session is released in
+    // handleRecordingComplete.
+    recordOutput = false;
+    session.recorder.stop();
+    session.recorder.export();
+}
 
 /**
  * cache the custom WaveTables that are available to the instruments
@@ -411,6 +490,8 @@ const AudioService =
 {
     initialized: false,
     reset,
+    togglePlayback,
+    toggleRecordingState,
     cacheCustomTables,
     applyModules,
     getAudioContext,
@@ -444,22 +525,6 @@ const AudioService =
         prepareEnvironment( audioContext, waveTables );
 
         AudioService.cacheCustomTables( state.song.activeSong.instruments );
-    },
-    toggleRecordingState(): void {
-        recordOutput = !recordOutput;
-        if ( recordOutput && outputRecorderRef ) {
-            if ( !recorder ) {
-                recorder = new ( outputRecorderRef )( compressor, {
-                    callback : handleRecordingComplete
-                });
-            }
-            if ( playing ) {
-                recorder.record();
-            }
-        } else if ( recorder ) {
-            recorder.stop();
-            recorder.export();
-        }
     },
     cacheAllOscillators( instrumentIndex: number, instrument: Instrument ): void {
         instrument.oscillators.forEach(( oscillator, oscillatorIndex ) => {
@@ -629,16 +694,35 @@ function createVoiceGainStructure( output: AudioNode ): InstrumentVoice {
     return { oscillatorNode, adsrNode };
 }
 
-function handleRecordingComplete( blob: Blob ): void {
-    const blobUrl = blobToResource( blob );
-    saveAsFile( blobUrl, "efflux-output.wav" );
-    disposeResource( blobUrl );
+/**
+ * Handles the WAV Blob exported by a recording session's worker.
+ * The file is saved exactly once, after which the session's ScriptProcessor
+ * node, source connection and worker are released. The session identity keeps
+ * this safe when a previous session's export result arrives after a new
+ * session has already started.
+ */
+function handleRecordingComplete( blob: Blob, session: RecordingSession ): void {
+    if ( session.completed ) {
+        return;
+    }
+    session.completed = true;
 
-    // free recorder resources
+    try {
+        const blobUrl = blobToResource( blob );
+        saveAsFile( blobUrl, "efflux-output.wav" );
+        disposeResource( blobUrl );
 
-    recorder.dispose();
-    recorder = null;
-    recordOutput = false;
+        store.commit( "showNotification", { message: store.getters.t( "messages.recordingSaved" ) });
+    } finally {
+        // always release the session's ScriptProcessor node, source connection
+        // and worker, even if saving the file fails
+        session.recorder.dispose();
 
-    store.commit( "showNotification", { message: store.getters.t( "messages.recordingSaved" ) });
+        // only the current session owns the shared switch state / handle;
+        // a late completion of an earlier session must not touch the new one
+        if ( recordingSession === session ) {
+            recordingSession = null;
+            recordOutput = false;
+        }
+    }
 }

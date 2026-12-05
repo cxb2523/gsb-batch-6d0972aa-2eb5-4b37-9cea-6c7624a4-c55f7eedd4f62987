@@ -1,0 +1,60 @@
+{
+  "name": "stemdeck",
+  "version": "0.1.0",
+  "description": "Open-source desktop DJ app with AI stem separation, keylock pitch/tempo control, and beat sync — powered by your local music files.",
+  "main": "./out/main/index.js",
+  "license": "MIT",
+  "author": "Alexander Liteplo",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/AlexanderLiteplo/stemdeck.git"
+  },
+  "scripts": {
+    "build:worklet": "node scripts/build-worklets.mjs",
+    "dev": "npm run build:worklet && electron-vite dev",
+    "build": "npm run build:worklet && electron-vite build",
+    "start": "npm run build && electron-vite preview",
+    "typecheck": "tsc --noEmit -p tsconfig.node.json && tsc --noEmit -p tsconfig.web.json",
+    "test": "node scripts/test.mjs",
+    "icon": "electron scripts/make-icon.cjs",
+    "dist": "npm run build && electron-builder --mac"
+  },
+  "build": {
+    "appId": "com.alexanderliteplo.stemdeck",
+    "productName": "StemDeck",
+    "directories": {
+      "output": "release"
+    },
+    "files": ["out/**/*", "package.json"],
+    "mac": {
+      "category": "public.app-category.music",
+      "target": ["dir"],
+      "hardenedRuntime": true,
+      "entitlements": "build/entitlements.mac.plist",
+      "entitlementsInherit": "build/entitlements.mac.plist",
+      "extendInfo": {
+        "NSCameraUsageDescription": "StemDeck records your camera for video reels of your mixes.",
+        "NSMicrophoneUsageDescription": "StemDeck records your microphone so you can talk over your mixes."
+      }
+    }
+  },
+  "dependencies": {
+    "essentia.js": "^0.1.3",
+    "react": "^19.2.7",
+    "react-dom": "^19.2.7",
+    "signalsmith-stretch": "1.3.2",
+    "zustand": "^5.0.14"
+  },
+  "devDependencies": {
+    "@types/node": "^20.19.43",
+    "@types/react": "^19.2.17",
+    "@types/react-dom": "^19.2.3",
+    "@vitejs/plugin-react": "^5.2.0",
+    "electron": "^41.7.1",
+    "electron-builder": "^26.15.3",
+    "electron-vite": "^5.0.0",
+    "esbuild": "^0.28.1",
+    "typescript": "^6.0.3",
+    "vite": "^7.3.6"
+  }
+}
